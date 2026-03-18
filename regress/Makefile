@@ -85,6 +85,7 @@ LTESTS= 	connect \
 		portnum \
 		keytype \
 		kextype \
+		dhkex \
 		cert-hostkey \
 		cert-userkey \
 		host-expand \
