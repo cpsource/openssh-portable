@@ -2589,10 +2589,16 @@ int
 sshkey_private_deserialize_sk(struct sshbuf *buf, struct sshkey *k)
 {
 	int r;
+	struct sshbuf *key_handle = NULL, *reserved = NULL;
 
-	if ((k->sk_key_handle = sshbuf_new()) == NULL ||
-	    (k->sk_reserved = sshbuf_new()) == NULL)
+	if ((key_handle = sshbuf_new()) == NULL ||
+	    (reserved = sshbuf_new()) == NULL) {
+		sshbuf_free(key_handle);
+		sshbuf_free(reserved);
 		return SSH_ERR_ALLOC_FAIL;
+	}
+	k->sk_key_handle = key_handle;
+	k->sk_reserved = reserved;
 	if ((r = sshbuf_get_cstring(buf, &k->sk_application, NULL)) != 0 ||
 	    (r = sshbuf_get_u8(buf, &k->sk_flags)) != 0 ||
 	    (r = sshbuf_get_stringb(buf, k->sk_key_handle)) != 0 ||
