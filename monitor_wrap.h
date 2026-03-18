@@ -44,7 +44,7 @@ struct sshkey_sig_details;
 void mm_log_handler(LogLevel, int, const char *, void *);
 int mm_is_monitor(void);
 #ifdef WITH_OPENSSL
-DH *mm_choose_dh(int, int, int);
+EVP_PKEY *mm_choose_dh(int, int, int);
 #endif
 void mm_sshkey_setcompat(struct ssh *);
 int mm_sshkey_sign(struct ssh *, struct sshkey *, u_char **, size_t *,

@@ -34,7 +34,9 @@
 #include <signal.h>
 
 #include <openssl/bn.h>
-#include <openssl/dh.h>
+#include <openssl/evp.h>
+#include <openssl/core_names.h>
+#include <openssl/param_build.h>
 
 #include "kex.h"
 #include "sshbuf.h"
@@ -45,87 +47,145 @@
 int
 kex_dh_keygen(struct kex *kex)
 {
+	EVP_PKEY *params = NULL;
+	int err;
+
 	switch (kex->kex_type) {
 	case KEX_DH_GRP1_SHA1:
-		kex->dh = dh_new_group1();
+		params = dh_new_group1();
 		break;
 	case KEX_DH_GRP14_SHA1:
 	case KEX_DH_GRP14_SHA256:
-		kex->dh = dh_new_group14();
+		params = dh_new_group14();
 		break;
 	case KEX_DH_GRP16_SHA512:
-		kex->dh = dh_new_group16();
+		params = dh_new_group16();
 		break;
 	case KEX_DH_GRP18_SHA512:
-		kex->dh = dh_new_group18();
+		params = dh_new_group18();
 		break;
 	default:
 		return SSH_ERR_INVALID_ARGUMENT;
 	}
-	if (kex->dh == NULL)
+	if (params == NULL)
 		return SSH_ERR_ALLOC_FAIL;
-	return (dh_gen_key(kex->dh, kex->we_need * 8));
+	kex->dh_pkey = dh_gen_key_pkey(params, kex->we_need * 8, &err);
+	EVP_PKEY_free(params);
+	if (kex->dh_pkey == NULL)
+		return err;
+	return 0;
 }
 
+/*
+ * Compute DH shared secret using EVP_PKEY_derive.
+ * Constructs a peer EVP_PKEY from dh_pub + our parameters, then derives.
+ */
 int
 kex_dh_compute_key(struct kex *kex, BIGNUM *dh_pub, struct sshbuf *out)
 {
 	BIGNUM *shared_secret = NULL;
+	BIGNUM *dh_p = NULL, *dh_g = NULL;
+	EVP_PKEY *peer_pkey = NULL;
+	EVP_PKEY_CTX *derive_ctx = NULL;
+	OSSL_PARAM_BLD *bld = NULL;
+	OSSL_PARAM *params = NULL;
+	EVP_PKEY_CTX *fromdata_ctx = NULL;
 	u_char *kbuf = NULL;
 	size_t klen = 0;
-	int kout, r;
+	int r;
 
-#ifdef DEBUG_KEXDH
-	fprintf(stderr, "dh_pub= ");
-	BN_print_fp(stderr, dh_pub);
-	fprintf(stderr, "\n");
-	debug("bits %d", BN_num_bits(dh_pub));
-	DHparams_print_fp(stderr, kex->dh);
-	fprintf(stderr, "\n");
-#endif
-
-	if (!dh_pub_is_valid(kex->dh, dh_pub)) {
+	if (!dh_pub_is_valid(kex->dh_pkey, dh_pub)) {
 		r = SSH_ERR_MESSAGE_INCOMPLETE;
 		goto out;
 	}
-	klen = DH_size(kex->dh);
+
+	/* Extract p and g from our key to build the peer key */
+	if (dh_get_params(kex->dh_pkey, &dh_p, &dh_g, NULL) != 0) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
+
+	/* Build peer EVP_PKEY with same params + peer's public key */
+	if ((bld = OSSL_PARAM_BLD_new()) == NULL ||
+	    OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, dh_p) != 1 ||
+	    OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, dh_g) != 1 ||
+	    OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, dh_pub) != 1 ||
+	    (params = OSSL_PARAM_BLD_to_param(bld)) == NULL) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
+	if ((fromdata_ctx = EVP_PKEY_CTX_new_from_name(NULL, "DH",
+	    NULL)) == NULL ||
+	    EVP_PKEY_fromdata_init(fromdata_ctx) != 1 ||
+	    EVP_PKEY_fromdata(fromdata_ctx, &peer_pkey, EVP_PKEY_PUBLIC_KEY,
+	    params) != 1) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
+
+	/* Derive shared secret */
+	if ((derive_ctx = EVP_PKEY_CTX_new_from_pkey(NULL, kex->dh_pkey,
+	    NULL)) == NULL ||
+	    EVP_PKEY_derive_init(derive_ctx) != 1 ||
+	    EVP_PKEY_derive_set_peer(derive_ctx, peer_pkey) != 1) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
+	/* Get required buffer size */
+	if (EVP_PKEY_derive(derive_ctx, NULL, &klen) != 1) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
 	if ((kbuf = malloc(klen)) == NULL ||
 	    (shared_secret = BN_new()) == NULL) {
 		r = SSH_ERR_ALLOC_FAIL;
 		goto out;
 	}
-	if ((kout = DH_compute_key(kbuf, dh_pub, kex->dh)) < 0 ||
-	    BN_bin2bn(kbuf, kout, shared_secret) == NULL) {
+	if (EVP_PKEY_derive(derive_ctx, kbuf, &klen) != 1) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
+	if (BN_bin2bn(kbuf, klen, shared_secret) == NULL) {
 		r = SSH_ERR_LIBCRYPTO_ERROR;
 		goto out;
 	}
 #ifdef DEBUG_KEXDH
-	dump_digest("shared secret", kbuf, kout);
+	dump_digest("shared secret", kbuf, klen);
 #endif
 	r = sshbuf_put_bignum2(out, shared_secret);
  out:
 	freezero(kbuf, klen);
 	BN_clear_free(shared_secret);
+	BN_free(dh_p);
+	BN_free(dh_g);
+	OSSL_PARAM_BLD_free(bld);
+	OSSL_PARAM_free(params);
+	EVP_PKEY_CTX_free(fromdata_ctx);
+	EVP_PKEY_free(peer_pkey);
+	EVP_PKEY_CTX_free(derive_ctx);
 	return r;
 }
 
 int
 kex_dh_keypair(struct kex *kex)
 {
-	const BIGNUM *pub_key;
+	BIGNUM *pub_key = NULL;
 	struct sshbuf *buf = NULL;
 	int r;
 
 	if ((r = kex_dh_keygen(kex)) != 0)
 		return r;
-	DH_get0_key(kex->dh, &pub_key, NULL);
-	if ((buf = sshbuf_new()) == NULL)
+	if (EVP_PKEY_get_bn_param(kex->dh_pkey, OSSL_PKEY_PARAM_PUB_KEY,
+	    &pub_key) != 1)
+		return SSH_ERR_LIBCRYPTO_ERROR;
+	if ((buf = sshbuf_new()) == NULL) {
+		BN_free(pub_key);
 		return SSH_ERR_ALLOC_FAIL;
+	}
 	if ((r = sshbuf_put_bignum2(buf, pub_key)) != 0 ||
 	    (r = sshbuf_get_u32(buf, NULL)) != 0)
 		goto out;
 #ifdef DEBUG_KEXDH
-	DHparams_print_fp(stderr, kex->dh);
 	fprintf(stderr, "pub= ");
 	BN_print_fp(stderr, pub_key);
 	fprintf(stderr, "\n");
@@ -133,6 +193,7 @@ kex_dh_keypair(struct kex *kex)
 	kex->client_pub = buf;
 	buf = NULL;
  out:
+	BN_free(pub_key);
 	sshbuf_free(buf);
 	return r;
 }
@@ -141,7 +202,7 @@ int
 kex_dh_enc(struct kex *kex, const struct sshbuf *client_blob,
     struct sshbuf **server_blobp, struct sshbuf **shared_secretp)
 {
-	const BIGNUM *pub_key;
+	BIGNUM *pub_key = NULL;
 	struct sshbuf *server_blob = NULL;
 	int r;
 
@@ -150,7 +211,11 @@ kex_dh_enc(struct kex *kex, const struct sshbuf *client_blob,
 
 	if ((r = kex_dh_keygen(kex)) != 0)
 		goto out;
-	DH_get0_key(kex->dh, &pub_key, NULL);
+	if (EVP_PKEY_get_bn_param(kex->dh_pkey, OSSL_PKEY_PARAM_PUB_KEY,
+	    &pub_key) != 1) {
+		r = SSH_ERR_LIBCRYPTO_ERROR;
+		goto out;
+	}
 	if ((server_blob = sshbuf_new()) == NULL) {
 		r = SSH_ERR_ALLOC_FAIL;
 		goto out;
@@ -163,8 +228,9 @@ kex_dh_enc(struct kex *kex, const struct sshbuf *client_blob,
 	*server_blobp = server_blob;
 	server_blob = NULL;
  out:
-	DH_free(kex->dh);
-	kex->dh = NULL;
+	BN_free(pub_key);
+	EVP_PKEY_free(kex->dh_pkey);
+	kex->dh_pkey = NULL;
 	sshbuf_free(server_blob);
 	return r;
 }
@@ -193,8 +259,8 @@ kex_dh_dec(struct kex *kex, const struct sshbuf *dh_blob,
 	buf = NULL;
  out:
 	BN_free(dh_pub);
-	DH_free(kex->dh);
-	kex->dh = NULL;
+	EVP_PKEY_free(kex->dh_pkey);
+	kex->dh_pkey = NULL;
 	sshbuf_free(buf);
 	return r;
 }
