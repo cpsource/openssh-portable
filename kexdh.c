@@ -99,6 +99,12 @@ kex_dh_compute_key(struct kex *kex, BIGNUM *dh_pub, struct sshbuf *out)
 		r = SSH_ERR_LIBCRYPTO_ERROR;
 		goto out;
 	}
+	/* Reject trivial shared secret values (RFC 4253 Section 8) */
+	if (BN_is_zero(shared_secret) || BN_is_one(shared_secret)) {
+		logit("DH shared secret is trivial");
+		r = SSH_ERR_INVALID_FORMAT;
+		goto out;
+	}
 #ifdef DEBUG_KEXDH
 	dump_digest("shared secret", kbuf, kout);
 #endif
